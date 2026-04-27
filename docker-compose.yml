@@ -1,0 +1,218 @@
+# ============================================================
+# CONFIGS: File config lưu trong Swarm cluster state
+# ============================================================
+configs:
+  nginx_proxy_conf:
+    file: ./configs/nginx.conf
+
+# ============================================================
+# NETWORKS: Định nghĩa mạng overlay cho stack
+# ============================================================
+networks:
+  frontend-net:
+    driver: overlay        # Bắt buộc dùng overlay trong Swarm (trải dài qua nodes)
+    attachable: true       # Cho phép standalone containers attach vào (dùng để debug)
+    ipam:
+      config:
+        - subnet: 10.10.1.0/24
+
+  backend-net:
+    driver: overlay
+    attachable: true
+    ipam:
+      config:
+        - subnet: 10.10.2.0/24
+
+# ============================================================
+# VOLUMES: Persistent storage
+# ============================================================
+volumes:
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+
+# ============================================================
+# SERVICES
+# ============================================================
+services:
+
+  # ----------------------------------------------------------
+  # NGINX: Load Balancer / Reverse Proxy
+  # ----------------------------------------------------------
+  nginx:
+    image: nginx:1.25-alpine
+    ports:
+      - target: 80          # Port bên trong container
+        published: 80       # Port expose ra ngoài (trên tất cả nodes!)
+        protocol: tcp
+        mode: ingress       # Ingress mode: dùng routing mesh (default, recommended)
+    networks:
+      - frontend-net
+    configs:
+      - source: nginx_proxy_conf
+        target: /etc/nginx/conf.d/custom.conf
+        mode: 0444
+    deploy:
+      replicas: 2
+      placement:
+        constraints:
+          - node.role == worker   # Chỉ chạy trên worker nodes
+      update_config:
+        parallelism: 1            # Update từng container một
+        delay: 10s                # Chờ 10s giữa mỗi lần update
+        failure_action: rollback  # Tự rollback nếu update thất bại
+        monitor: 30s              # Monitor trong 30s sau update trước khi tiếp tục
+        max_failure_ratio: 0.3    # Cho phép 30% tasks fail trước khi coi là thất bại
+        order: start-first        # Khởi container mới trước khi kill cái cũ (zero-downtime)
+      restart_policy:
+        condition: on-failure     # Restart khi container exit với non-zero code
+        delay: 5s                 # Chờ 5s trước khi restart
+        max_attempts: 3           # Thử tối đa 3 lần
+        window: 120s              # Sau 120s không fail thì reset counter
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider --tries=3 http://127.0.0.1/nginx-health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ----------------------------------------------------------
+  # WEB APP: Backend application
+  # ----------------------------------------------------------
+  webapp:
+    image: nginxdemos/hello:plain-text    # Demo app hiển thị hostname (dùng để test load balancing)
+    networks:
+      - frontend-net
+      - backend-net
+    deploy:
+      replicas: 3
+      placement:
+        constraints:
+          - node.role == worker
+        preferences:
+          - spread: node.id         # Phân tán đều qua các nodes
+      update_config:
+        parallelism: 1
+        delay: 15s
+        failure_action: rollback
+        order: start-first
+      restart_policy:
+        condition: any              # Restart kể cả khi exit code = 0 (luôn muốn app chạy)
+        delay: 5s
+        max_attempts: 5
+        window: 60s
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+        reservations:
+          cpus: "0.25"
+          memory: 128M
+    environment:
+      - APP_ENV=production
+      - LOG_LEVEL=info
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ----------------------------------------------------------
+  # REDIS: In-memory cache
+  # ----------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    networks:
+      - backend-net
+    volumes:
+      - redis-data:/data
+    deploy:
+      replicas: 1                   # Stateful service → chỉ 1 replica (hoặc dùng Redis Cluster)
+      placement:
+        constraints:
+          - node.labels.role == worker  # Dùng custom label thay vì node.role
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+        max_attempts: 3
+        window: 120s
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          cpus: "0.1"
+          memory: 256M
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ----------------------------------------------------------
+  # POSTGRES: Database
+  # ----------------------------------------------------------
+  postgres:
+    image: postgres:15-alpine
+    networks:
+      - backend-net
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: changeme_in_production   # THỰC TẾ: dùng Docker Secrets
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.labels.role == worker
+      restart_policy:
+        condition: on-failure
+        delay: 15s
+        max_attempts: 3
+        window: 120s
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser -d appdb"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ----------------------------------------------------------
+  # VISUALIZER: Công cụ xem Swarm cluster (chỉ dùng cho dev/lab)
+  # ----------------------------------------------------------
+  visualizer:
+    image: dockersamples/visualizer:stable
+    ports:
+      - target: 8080
+        published: 8080
+        mode: host              # Host mode: chỉ expose trên node đang chạy container (không qua routing mesh)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro   # Cần để đọc thông tin cluster
+    networks:
+      - frontend-net
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager   # PHẢI chạy trên manager (vì cần Docker socket)
+      restart_policy:
+        condition: on-failure
